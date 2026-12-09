@@ -111,6 +111,10 @@ pub struct EmbedModel {
     /// Side length when the ONNX graph does not record one.
     pub image_side: u32,
     pub family: EmbedFamily,
+    /// First-run semantic search floor. Later slider moves are kept per model.
+    pub strictness: f32,
+    /// First-run text-detector long side.
+    pub det_side: u32,
     files: &'static [ModelFile],
 }
 
@@ -196,6 +200,8 @@ pub const EMBED_MODELS: &[EmbedModel] = &[
         detail: "Fastest. 224 pixels, 512 numbers. About 150 MB.",
         image_side: 224,
         family: EmbedFamily::Clip,
+        strictness: 0.185,
+        det_side: 960,
         files: CLIP_B32,
     },
     EmbedModel {
@@ -204,6 +210,8 @@ pub const EMBED_MODELS: &[EmbedModel] = &[
         detail: "Finer patches. 224 pixels, 512 numbers. About 150 MB.",
         image_side: 224,
         family: EmbedFamily::Clip,
+        strictness: 0.200,
+        det_side: 960,
         files: CLIP_B16,
     },
     EmbedModel {
@@ -212,6 +220,8 @@ pub const EMBED_MODELS: &[EmbedModel] = &[
         detail: "Larger model. 224 pixels, 768 numbers. About 430 MB.",
         image_side: 224,
         family: EmbedFamily::Clip,
+        strictness: 0.220,
+        det_side: 1280,
         files: CLIP_L14,
     },
     EmbedModel {
@@ -220,6 +230,8 @@ pub const EMBED_MODELS: &[EmbedModel] = &[
         detail: "Largest input. 336 pixels, 768 numbers. About 430 MB.",
         image_side: 336,
         family: EmbedFamily::Clip,
+        strictness: 0.240,
+        det_side: 1440,
         files: CLIP_L14_336,
     },
     EmbedModel {
@@ -228,6 +240,8 @@ pub const EMBED_MODELS: &[EmbedModel] = &[
         detail: "Scores a phrase against one photo. 224 pixels, 768 numbers. About 400 MB.",
         image_side: 224,
         family: EmbedFamily::Siglip,
+        strictness: 0.080,
+        det_side: 960,
         files: SIGLIP2,
     },
 ];
@@ -266,6 +280,63 @@ pub fn embed_dir(root: &Path, id: &str) -> PathBuf {
     } else {
         root.join(id)
     }
+}
+
+pub struct EmbedTuning {
+    pub strictness: f32,
+    pub det_side: u32,
+}
+
+fn tuning_path(root: &Path, id: &str) -> PathBuf {
+    root.join("embed-tuning").join(id)
+}
+
+/// Saved slider values for this model, or the first-run defaults when none are saved.
+pub fn embed_tuning(root: &Path, id: &str) -> EmbedTuning {
+    let fallback = embed_spec(id)
+        .map(|model| EmbedTuning {
+            strictness: model.strictness,
+            det_side: model.det_side,
+        })
+        .unwrap_or(EmbedTuning {
+            strictness: 0.185,
+            det_side: 960,
+        });
+    let Ok(text) = std::fs::read_to_string(tuning_path(root, id)) else {
+        return fallback;
+    };
+    let mut parts = text.split_whitespace();
+    let Some(strictness) = parts.next().and_then(|part| part.parse::<f32>().ok()) else {
+        return fallback;
+    };
+    let Some(det_side) = parts.next().and_then(|part| part.parse::<u32>().ok()) else {
+        return fallback;
+    };
+    EmbedTuning {
+        strictness: strictness.clamp(0.050, 0.400),
+        det_side: det_side.clamp(640, 1600),
+    }
+}
+
+/// Drop every saved slider value so each model uses its first-run defaults again.
+pub fn reset_embed_tuning(root: &Path) -> Result<()> {
+    let dir = root.join("embed-tuning");
+    if dir.is_dir() {
+        std::fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+pub fn save_embed_tuning(root: &Path, id: &str, strictness: f32, det_side: u32) -> Result<()> {
+    if embed_spec(id).is_none() {
+        return Err(anyhow!("unknown embedding model {id}"));
+    }
+    let dir = root.join("embed-tuning");
+    std::fs::create_dir_all(&dir)?;
+    let strictness = strictness.clamp(0.050, 0.400);
+    let det_side = det_side.clamp(640, 1600);
+    std::fs::write(tuning_path(root, id), format!("{strictness:.3} {det_side}\n"))?;
+    Ok(())
 }
 
 pub fn embed_installed(root: &Path, id: &str) -> bool {
@@ -422,6 +493,25 @@ mod tests {
         assert_eq!(embed_choice(&dir), "clip-vit-b16");
         assert_eq!(embed_dir(&dir, "clip-vit-b16"), dir.join("clip-vit-b16"));
         assert!(set_embed_choice(&dir, "not-a-model").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_first_run_uses_the_model_default_until_a_slider_is_saved() {
+        let dir = scratch();
+        let first = embed_tuning(&dir, "siglip2-base");
+        assert!((first.strictness - 0.080).abs() < 0.001);
+        assert_eq!(first.det_side, 960);
+        save_embed_tuning(&dir, "siglip2-base", 0.120, 1280).unwrap();
+        let saved = embed_tuning(&dir, "siglip2-base");
+        assert!((saved.strictness - 0.120).abs() < 0.001);
+        assert_eq!(saved.det_side, 1280);
+        let clip = embed_tuning(&dir, "clip-vit-b32");
+        assert!((clip.strictness - 0.185).abs() < 0.001);
+        reset_embed_tuning(&dir).unwrap();
+        let again = embed_tuning(&dir, "siglip2-base");
+        assert!((again.strictness - 0.080).abs() < 0.001);
+        assert_eq!(again.det_side, 960);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

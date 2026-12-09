@@ -53,6 +53,8 @@ pub struct ReadyInfo {
     pub runtime: String,
     pub cuda: bool,
     pub embed_model: String,
+    pub strictness: f32,
+    pub det_side: u32,
 }
 
 pub struct Engine {
@@ -83,6 +85,7 @@ impl Engine {
         cfg.ensure_dirs()?;
         let db = Library::open(&cfg.db_path())?;
         let embed_id = models::embed_choice(&cfg.model_dir);
+        let tuning = models::embed_tuning(&cfg.model_dir, &embed_id);
         let mut engine = Self {
             cfg,
             db,
@@ -97,6 +100,7 @@ impl Engine {
             trial: None,
             frozen: false,
         };
+        engine.cfg.det_limit = tuning.det_side;
         engine.load_models();
         Ok(engine)
     }
@@ -116,6 +120,8 @@ impl Engine {
             runtime: runtime::runtime_label(),
             cuda: self.cfg.cuda,
             embed_model: self.embed_id.clone(),
+            strictness: models::embed_tuning(&self.cfg.model_dir, &self.embed_id).strictness,
+            det_side: self.cfg.det_limit,
         }
     }
 
@@ -705,16 +711,35 @@ impl Engine {
 
     fn attach_store(&mut self, clip: Clip) -> Result<()> {
         let dim = clip.dim();
-        let store = Store::open(&self.cfg.embed_path(), dim)?;
-        if store.rebuilt {
-            self.db.reset_embed_status()?;
-            self.note("Embedding file dimension changed. Images will be embedded again.");
-        }
+        self.keep_legacy_embeddings();
+        let store = Store::open(&self.cfg.embed_path_for(&self.embed_id), dim)?;
+        let rebuilt = store.rebuilt;
         self.clip_stamp = Clip::stamp(&models::embed_dir(&self.cfg.model_dir, &self.embed_id));
-        self.db.invalidate_embed(&self.clip_stamp)?;
         self.clip = Some(clip);
         self.store = Some(store);
+        if rebuilt {
+            self.db.reset_embed_status()?;
+        } else {
+            let ids = self.store.as_ref().map(|store| store.filled_ids()).unwrap_or_default();
+            self.db.adopt_embed_ids(&ids, &self.clip_stamp)?;
+        }
         Ok(())
+    }
+
+    /// The first per-model file takes the vectors written before models were split.
+    /// A dimension change used to leave the previous vectors in `embeddings.bin.bak`.
+    /// Those are the original CLIP ViT-B/32 library.
+    fn keep_legacy_embeddings(&self) {
+        let dest = self.cfg.embed_path_for(&self.embed_id);
+        let legacy = self.cfg.embed_path();
+        if legacy.is_file() && !dest.exists() {
+            let _ = std::fs::rename(&legacy, &dest);
+        }
+        let b32 = self.cfg.embed_path_for("clip-vit-b32");
+        let bak = self.cfg.data_dir.join("embeddings.bin.bak");
+        if !b32.exists() && embedding_dim(&bak) == Some(512) {
+            let _ = std::fs::rename(&bak, &b32);
+        }
     }
 
     fn load_models(&mut self) {
@@ -843,14 +868,15 @@ impl Engine {
         let clip = self.load_clip(&env, id, &dir, self.cfg.cuda)?;
         self.clip = None;
         self.store = None;
-        let _ = std::fs::remove_file(self.cfg.embed_path());
-        self.db.reset_embed_status()?;
         models::set_embed_choice(&self.cfg.model_dir, id)?;
         self.embed_id = id.to_string();
+        let tuning = models::embed_tuning(&self.cfg.model_dir, id);
+        self.set_det_limit(tuning.det_side);
         self.attach_store(clip)?;
+        let kept = self.store.as_ref().map(|store| store.filled_ids().len()).unwrap_or(0);
         self.note(format!(
-            "Using {}. Saved embeddings were cleared and will be built again.",
-            spec.label
+            "Using {}. {kept} embeddings for this model were kept. Other models stay on disk. Match strictness {:.3}, text detector long side {}.",
+            spec.label, tuning.strictness, tuning.det_side
         ));
         Ok(true)
     }
@@ -1018,6 +1044,8 @@ pub enum Cmd {
     TrialSiglip(std::path::PathBuf),
     RetryErrors,
     SetDetLimit(u32),
+    RememberTuning { strictness: f32, det_side: u32 },
+    ResetEmbedTuning,
     SetCuda(bool),
     Shutdown,
 }
@@ -1037,6 +1065,7 @@ pub enum Event {
     Idle,
     Roots(Vec<(i64, String)>),
     Shelf(Shelf),
+    Tuning { strictness: f32, det_side: u32 },
 }
 
 pub struct Handle {
@@ -1311,6 +1340,27 @@ fn dispatch(
             send_shelf(engine, ev);
         }
         Cmd::SetDetLimit(limit) => engine.set_det_limit(limit),
+        Cmd::RememberTuning { strictness, det_side } => {
+            if let Err(err) = models::save_embed_tuning(&engine.cfg.model_dir, &engine.embed_id, strictness, det_side)
+            {
+                let _ = ev.send(Event::Error(format!("{err:#}")));
+            }
+        }
+        Cmd::ResetEmbedTuning => {
+            if let Err(err) = models::reset_embed_tuning(&engine.cfg.model_dir) {
+                let _ = ev.send(Event::Error(format!("{err:#}")));
+            } else {
+                let tuning = models::embed_tuning(&engine.cfg.model_dir, &engine.embed_id);
+                engine.set_det_limit(tuning.det_side);
+                let _ = ev.send(Event::Tuning {
+                    strictness: tuning.strictness,
+                    det_side: tuning.det_side,
+                });
+                let _ = ev.send(Event::Note(
+                    "Match strictness and the text detector are back to each model's defaults.".into(),
+                ));
+            }
+        }
         Cmd::SetCuda(cuda) => {
             if let Err(err) = engine.set_cuda(cuda) {
                 let _ = ev.send(Event::Error(format!("{err:#}")));
@@ -1645,6 +1695,16 @@ fn duplicates_yielding(
         }
     }
     Ok(Some(hits))
+}
+
+fn embedding_dim(path: &Path) -> Option<u32> {
+    let mut file = std::fs::File::open(path).ok()?;
+    let mut bytes = [0u8; 16];
+    std::io::Read::read_exact(&mut file, &mut bytes).ok()?;
+    if &bytes[0..4] != b"SEMX" {
+        return None;
+    }
+    Some(u32::from_le_bytes(bytes[8..12].try_into().ok()?))
 }
 
 fn trial_siglip(

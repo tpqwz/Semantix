@@ -39,6 +39,12 @@ impl Config {
         self.data_dir.join("embeddings.bin")
     }
 
+    /// Vectors for one embedding model. The legacy `embeddings.bin` is the file
+    /// written before models were stored separately.
+    pub fn embed_path_for(&self, model_id: &str) -> PathBuf {
+        self.data_dir.join(format!("embeddings-{model_id}.bin"))
+    }
+
     pub fn frames_dir(&self) -> PathBuf {
         self.data_dir.join("frames")
     }

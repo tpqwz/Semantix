@@ -2,4 +2,5 @@
 /dist/
 /runtime/
 /demo/
+/samples/library/
 *.onnx

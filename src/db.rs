@@ -336,6 +336,23 @@ impl Library {
         Ok(())
     }
 
+    /// Mark `ids` embedded for `stamp` and leave every other present photo pending.
+    pub fn adopt_embed_ids(&mut self, ids: &[i64], stamp: &str) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        tx.execute("UPDATE files SET embed_status='pending' WHERE present=1 AND embed_status='done'", [])?;
+        let now = now_secs();
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE files SET embed_status='done', embed_model=?2, updated_at=?3 WHERE id=?1",
+            )?;
+            for id in ids {
+                stmt.execute(params![id, stamp, now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn get(&self, id: i64) -> Result<FileRow> {
         self.conn
             .query_row(
@@ -898,6 +915,16 @@ mod tests {
         assert_eq!(ids.len(), 1);
         let row = db.get(ids[0]).unwrap();
         assert_eq!(row.path, "/photos/trip/a.jpg");
+        let kept = db.pending(Some(root), false, true).unwrap();
+        let id_a = db.id_by_path("/photos/trip/a.jpg").unwrap().unwrap();
+        let id_b = db.id_by_path("/photos/trip-extra/b.jpg").unwrap().unwrap();
+        db.set_embed_done(id_a, "old").unwrap();
+        db.set_embed_done(id_b, "old").unwrap();
+        db.adopt_embed_ids(&[id_a], "clip-b16").unwrap();
+        assert_eq!(db.get(id_a).unwrap().embed_status, "done");
+        assert_eq!(db.get(id_a).unwrap().embed_model.as_deref(), Some("clip-b16"));
+        assert_eq!(db.get(id_b).unwrap().embed_status, "pending");
+        assert!(kept.len() >= 2);
         let _ = std::fs::remove_dir_all(dir);
     }
 

@@ -107,6 +107,44 @@ pub fn cached_frames(
     Ok(files)
 }
 
+/// Open `video` in a player at `seconds`. Tries mpv, then VLC, then ffplay.
+pub fn play_at(video: &Path, seconds: f64) -> Result<()> {
+    if !video.is_file() {
+        return Err(anyhow!("video is not on disk: {}", video.display()));
+    }
+    let seconds = if seconds.is_finite() && seconds >= 0.0 { seconds } else { 0.0 };
+    let start = format!("{seconds:.3}");
+    let mut missing = Vec::new();
+    for (program, args) in player_invocations(&start, video) {
+        match std::process::Command::new(program)
+            .args(&args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(mut child) => {
+                std::thread::spawn(move || {
+                    let _ = child.wait();
+                });
+                return Ok(());
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => missing.push(program),
+            Err(err) => return Err(anyhow!("{program}: {err}")),
+        }
+    }
+    Err(anyhow!("no video player found ({})", missing.join(", ")))
+}
+
+fn player_invocations(start: &str, video: &Path) -> Vec<(&'static str, Vec<String>)> {
+    let path = video.display().to_string();
+    vec![
+        ("mpv", vec!["--no-terminal".into(), format!("--start={start}"), path.clone()]),
+        ("vlc", vec![format!("--start-time={start}"), path.clone()]),
+        ("ffplay", vec!["-ss".into(), start.into(), "-autoexit".into(), path]),
+    ]
+}
+
 pub fn source_note(image: &Path) -> Option<String> {
     let text = std::fs::read_to_string(sidecar_path(image)).ok()?;
     let mut lines = text.lines();
@@ -296,6 +334,17 @@ mod tests {
         assert_eq!(frames[0].mtime_ns, 10);
         assert_eq!(again[0].mtime_ns, 10);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[test]
+    fn vlc_starts_at_the_frame_time() {
+        let vlc = player_invocations("12.500", Path::new("/videos/clip.mp4"))
+            .into_iter()
+            .find(|(program, _)| *program == "vlc")
+            .unwrap();
+        assert!(vlc.1.iter().any(|arg| arg == "--start-time=12.500"));
+        assert!(vlc.1.iter().any(|arg| arg == "/videos/clip.mp4"));
     }
 
     #[test]

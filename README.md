@@ -20,6 +20,20 @@ On Linux and macOS, `chmod +x` the download before the first launch. The first O
 
 The window is [egui](https://github.com/emilk/egui). Indexing, ONNX Runtime, SQLite, and embedding search live in this Rust crate. The portable program is the binary. A `portable` file beside it keeps the library data next to the executable. The binary downloads ONNX Runtime and the models when they are not already on disk.
 
+## Sample gallery
+
+`samples/photos` is a set of drawn pictures for trying the app and for screenshots. It is not a personal photo library. Rebuild the pictures with `samples/make.sh` when ImageMagick is installed.
+
+```sh
+samples/make.sh
+semantix --data samples/library index samples/photos
+semantix --data samples/library
+```
+
+`--models` can point at a directory that already has the ONNX files. Without it, the sample library keeps its own copy.
+
+![Sample gallery](samples/gallery.png)
+
 ## Build
 
 ```sh

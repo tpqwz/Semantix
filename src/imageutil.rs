@@ -215,6 +215,28 @@ mod tests {
     }
 
     #[test]
+    fn sample_gallery_pictures_decode() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("samples/photos");
+        let names = [
+            "sunrise.png",
+            "sailboat.png",
+            "house.png",
+            "apple.png",
+            "tree.png",
+            "moon.png",
+            "flower.png",
+            "lighthouse.png",
+            "receipt-1042.png",
+        ];
+        for name in names {
+            let bytes = std::fs::read(root.join(name)).unwrap_or_else(|_| panic!("missing {name}"));
+            let decoded = decode(&bytes).unwrap_or_else(|_| panic!("decode {name}"));
+            assert!(decoded.rgb.width() >= 64, "{name}");
+            assert!(decoded.rgb.height() >= 64, "{name}");
+        }
+    }
+
+    #[test]
     fn a_stuck_file_does_not_hold_the_preview() {
         let dir = std::env::temp_dir().join(format!("semantix-stuck-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

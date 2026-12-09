@@ -7,6 +7,7 @@ use crate::engine::{self, Cmd, Event, Handle, Progress, Shelf};
 use crate::imageutil;
 use crate::models;
 use crate::search::{self, Hit, Mode};
+use crate::video;
 use anyhow::{anyhow, Result};
 use eframe::egui;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -207,6 +208,9 @@ impl GalleryApp {
                     self.ocr_ready = info.ocr;
                     self.clip_ready = info.clip;
                     self.embed_model = info.embed_model;
+                    self.search_floor = info.strictness;
+                    self.det_limit = info.det_side;
+                    self.apply_search_floor();
                     self.runtime = info.runtime;
                     self.data_dir = info.data_dir;
                     self.model_dir = info.model_dir;
@@ -260,6 +264,11 @@ impl GalleryApp {
                 Event::Error(message) => {
                     self.push_log(message.clone());
                     self.error = Some(message);
+                }
+                Event::Tuning { strictness, det_side } => {
+                    self.search_floor = strictness;
+                    self.det_limit = det_side;
+                    self.apply_search_floor();
                 }
                 Event::Idle => {
                     self.push_log("idle");
@@ -473,6 +482,23 @@ impl GalleryApp {
         self.selected = Some(id);
         if let Some(db) = self.db.as_ref() {
             self.detail = db.detail(id).ok().flatten();
+        }
+    }
+
+    fn open_picture(&mut self, id: i64) {
+        self.load_detail(id);
+        self.viewer = true;
+        self.show_known_thumb(id);
+        self.play_frame();
+    }
+
+    fn play_frame(&mut self) {
+        let Some(detail) = self.detail.as_ref() else { return };
+        let Some((source, seconds)) = frame_moment(&detail.exif_json) else { return };
+        if let Err(err) = video::play_at(Path::new(&source), seconds) {
+            let message = err.to_string();
+            self.push_log(message.clone());
+            self.error = Some(message);
         }
     }
 
@@ -845,6 +871,13 @@ impl eframe::App for GalleryApp {
 }
 
 impl GalleryApp {
+    fn remember_tuning(&self) {
+        self.handle.send(Cmd::RememberTuning {
+            strictness: self.search_floor,
+            det_side: self.det_limit,
+        });
+    }
+
     fn apply_search_floor(&mut self) {
         let floor = self.search_floor;
         let duplicates = self.tab == Tab::Duplicates;
@@ -1065,9 +1098,7 @@ impl GalleryApp {
                     ui.add(egui::Label::new(egui::RichText::new(card_note(&card)).small().weak()).truncate());
                 }
                 if response.double_clicked() {
-                    self.load_detail(card.id);
-                    self.viewer = true;
-                    self.show_known_thumb(card.id);
+                    self.open_picture(card.id);
                 } else if response.clicked() {
                     self.load_detail(card.id);
                 }
@@ -1106,9 +1137,7 @@ impl GalleryApp {
         });
         let response = response.inner;
         if response.double_clicked() {
-            self.load_detail(card.id);
-            self.viewer = true;
-            self.show_known_thumb(card.id);
+            self.open_picture(card.id);
         } else if response.clicked() {
             self.load_detail(card.id);
         }
@@ -1124,6 +1153,9 @@ impl GalleryApp {
         ui.horizontal(|ui| {
             if ui.button("Back").clicked() {
                 self.viewer = false;
+            }
+            if clip && ui.button("Play").clicked() {
+                self.play_frame();
             }
             ui.label(if clip {
                 "Esc closes · left and right step through the clip"
@@ -1261,6 +1293,7 @@ impl GalleryApp {
                 .changed()
             {
                 self.apply_search_floor();
+                self.remember_tuning();
             }
             ui.label(
                 egui::RichText::new("Higher keeps only closer photo matches. Lower shows more distant ones.")
@@ -1273,9 +1306,18 @@ impl GalleryApp {
             if ui.add(egui::Slider::new(&mut limit, 640..=1600)).changed() {
                 self.det_limit = limit as u32;
                 self.handle.send(Cmd::SetDetLimit(self.det_limit));
+                self.remember_tuning();
             }
             ui.label(
                 egui::RichText::new("How large a photo is when the text reader looks at it. Higher can read smaller type, and is slower. It does not change photo search.")
+                    .small()
+                    .weak(),
+            );
+            if ui.button("Reset slider defaults").clicked() {
+                self.handle.send(Cmd::ResetEmbedTuning);
+            }
+            ui.label(
+                egui::RichText::new("Puts every embedding model back on its first-run match strictness and text detector size.")
                     .small()
                     .weak(),
             );
@@ -1372,9 +1414,8 @@ impl GalleryApp {
             self.viewer = false;
         }
         if ui.input(|input| input.key_pressed(egui::Key::Enter)) && self.selected.is_some() && !self.viewer {
-            self.viewer = true;
             if let Some(id) = self.selected {
-                self.show_known_thumb(id);
+                self.open_picture(id);
             }
         }
         let cols = self.cols.max(1) as isize;
@@ -1603,13 +1644,22 @@ fn exif_lines(json: &str) -> Vec<String> {
 }
 
 fn frame_source(exif_json: &str) -> Option<String> {
+    frame_moment(exif_json).map(|(source, _)| source)
+}
+
+fn frame_moment(exif_json: &str) -> Option<(String, f64)> {
     let value = serde_json::from_str::<serde_json::Value>(exif_json).ok()?;
     let source = value.get("source")?.as_str()?.trim();
     if source.is_empty() {
-        None
-    } else {
-        Some(source.to_string())
+        return None;
     }
+    let seconds = value
+        .get("time")
+        .and_then(|item| item.as_str())
+        .and_then(|text| text.trim().trim_end_matches('s').trim().parse::<f64>().ok())
+        .filter(|seconds| seconds.is_finite() && *seconds >= 0.0)
+        .unwrap_or(0.0);
+    Some((source.to_string(), seconds))
 }
 
 #[cfg(test)]
@@ -1628,6 +1678,10 @@ mod tests {
         assert_eq!(
             frame_source(r#"{"source":"/videos/clip.mp4","time":"0.2s"}"#).as_deref(),
             Some("/videos/clip.mp4")
+        );
+        assert_eq!(
+            frame_moment(r#"{"source":"/videos/clip.mp4","time":"12.5s"}"#),
+            Some(("/videos/clip.mp4".to_string(), 12.5))
         );
         assert!(frame_source("{}").is_none());
     }

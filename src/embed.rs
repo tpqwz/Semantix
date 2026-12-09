@@ -191,6 +191,16 @@ impl Store {
         slots
     }
 
+    pub fn filled_ids(&self) -> Vec<i64> {
+        let mut ids = Vec::new();
+        for id in 1..self.capacity as i64 {
+            if self.contains(id) {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
     pub fn contains(&self, id: i64) -> bool {
         let at = self.offset(id);
         if at + 4 > self.mmap.len() {
@@ -451,6 +461,7 @@ mod tests {
         let hits = store.search(&vector, 2, None);
         assert_eq!(hits[0].0, 3);
         assert!((hits[0].1 - 1.0).abs() < 0.02, "{hits:?}");
+        assert_eq!(store.filled_ids(), vec![3]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
