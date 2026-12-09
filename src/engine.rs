@@ -52,6 +52,7 @@ pub struct ReadyInfo {
     pub clip: bool,
     pub runtime: String,
     pub cuda: bool,
+    pub embed_model: String,
 }
 
 pub struct Engine {
@@ -64,14 +65,24 @@ pub struct Engine {
     notes: Vec<String>,
     ocr_stamp: String,
     clip_stamp: String,
+    embed_id: String,
+    /// SigLIP 2 vectors for one folder. The CLIP library file is untouched.
+    trial: Option<SiglipTrial>,
     /// A failed CUDA session must not be followed by another session in-process.
     frozen: bool,
+}
+
+struct SiglipTrial {
+    clip: Clip,
+    store: Store,
+    folder: String,
 }
 
 impl Engine {
     pub fn open(cfg: Config) -> Result<Self> {
         cfg.ensure_dirs()?;
         let db = Library::open(&cfg.db_path())?;
+        let embed_id = models::embed_choice(&cfg.model_dir);
         let mut engine = Self {
             cfg,
             db,
@@ -82,6 +93,8 @@ impl Engine {
             notes: Vec::new(),
             ocr_stamp: String::new(),
             clip_stamp: String::new(),
+            embed_id,
+            trial: None,
             frozen: false,
         };
         engine.load_models();
@@ -102,6 +115,7 @@ impl Engine {
             clip: self.clip.is_some(),
             runtime: runtime::runtime_label(),
             cuda: self.cfg.cuda,
+            embed_model: self.embed_id.clone(),
         }
     }
 
@@ -334,6 +348,9 @@ impl Engine {
             let clip = self.clip.as_mut().ok_or_else(|| anyhow!("CLIP is not loaded"))?;
             clip.text(query)?
         };
+        if let Some(folder) = self.trial_folder() {
+            return self.compare_trial(query, &vector, &folder, limit);
+        }
         self.neighbors(&vector, limit, None)
     }
 
@@ -436,8 +453,9 @@ impl Engine {
         } else {
             None
         };
-        let clip = if status.clip {
-            match Clip::load(&env, &dir, true) {
+        let clip = if models::embed_installed(&dir, &self.embed_id) {
+            let embed_dir = models::embed_dir(&dir, &self.embed_id);
+            match self.load_clip(&env, &self.embed_id, &embed_dir, true) {
                 Ok(clip) => Some(clip),
                 Err(err) => {
                     self.note(format!("CUDA CLIP failed: {err}. Kept the current sessions. Restart to change device."));
@@ -692,7 +710,7 @@ impl Engine {
             self.db.reset_embed_status()?;
             self.note("Embedding file dimension changed. Images will be embedded again.");
         }
-        self.clip_stamp = Clip::stamp(&self.cfg.model_dir);
+        self.clip_stamp = Clip::stamp(&models::embed_dir(&self.cfg.model_dir, &self.embed_id));
         self.db.invalidate_embed(&self.clip_stamp)?;
         self.clip = Some(clip);
         self.store = Some(store);
@@ -750,8 +768,9 @@ impl Engine {
         if self.frozen {
             return;
         }
-        if status.clip && self.clip.is_none() {
-            match Clip::load(&env, &self.cfg.model_dir, self.cfg.cuda) {
+        let embed_dir = self.chosen_embed_dir();
+        if models::embed_installed(&self.cfg.model_dir, &self.embed_id) && self.clip.is_none() {
+            match self.load_clip(&env, &self.embed_id, &embed_dir, self.cfg.cuda) {
                 Ok(clip) => {
                     if let Err(err) = self.attach_store(clip) {
                         self.note(format!("embedding store: {err}"));
@@ -765,13 +784,196 @@ impl Engine {
                     }
                 }
             }
-        } else if !status.clip {
-            self.note("CLIP models are missing (vision.onnx, text.onnx, vocab.json, merges.txt). Semantic search is off.");
+        } else if self.clip.is_none() {
+            self.note(format!(
+                "The {} files are missing. Choose it under Embedding model to download them.",
+                models::embed_spec(&self.embed_id).map(|model| model.label).unwrap_or("embedding model")
+            ));
         }
         if status.ocr && !status.cls {
             self.note("Angle classifier is absent. Recognition continues without 180-degree correction.");
         }
         self.note(format!("ONNX Runtime: {}", runtime::runtime_label()));
+    }
+
+    fn load_clip(&self, env: &ort::environment::Environment, id: &str, dir: &Path, cuda: bool) -> Result<Clip> {
+        let spec = models::embed_spec(id);
+        let side = spec.map(|model| model.image_side).unwrap_or(224);
+        let family = spec.map(|model| model.family).unwrap_or(models::EmbedFamily::Clip);
+        Clip::load_family(env, dir, cuda, side, family)
+    }
+
+    fn chosen_embed_dir(&mut self) -> PathBuf {
+        if !models::embed_installed(&self.cfg.model_dir, &self.embed_id)
+            && self.embed_id != "clip-vit-b32"
+            && models::embed_installed(&self.cfg.model_dir, "clip-vit-b32")
+        {
+            let label = models::embed_spec(&self.embed_id)
+                .map(|model| model.label)
+                .unwrap_or("That model");
+            self.note(format!("{label} is not on disk. Staying on CLIP ViT-B/32."));
+            self.embed_id = "clip-vit-b32".to_string();
+        }
+        models::embed_dir(&self.cfg.model_dir, &self.embed_id)
+    }
+
+    /// Load `id` and drop the saved vectors. Returns whether the model changed.
+    pub fn switch_embed_model(&mut self, id: &str) -> Result<bool> {
+        let spec = models::embed_spec(id).ok_or_else(|| anyhow!("unknown embedding model {id}"))?;
+        if !models::embed_installed(&self.cfg.model_dir, id) {
+            return Err(anyhow!("{} is not downloaded", spec.label));
+        }
+        if self.embed_id == id && self.clip.is_some() {
+            self.note(format!("Already using {}.", spec.label));
+            return Ok(false);
+        }
+        if self.frozen {
+            self.note("Restart the app before switching embedding models.");
+            return Ok(false);
+        }
+        let env = match self.env.clone() {
+            Some(env) => env,
+            None => {
+                let env = runtime::environment(self.cfg.cuda)?;
+                self.env = Some(env.clone());
+                env
+            }
+        };
+        let dir = models::embed_dir(&self.cfg.model_dir, id);
+        let clip = self.load_clip(&env, id, &dir, self.cfg.cuda)?;
+        self.clip = None;
+        self.store = None;
+        let _ = std::fs::remove_file(self.cfg.embed_path());
+        self.db.reset_embed_status()?;
+        models::set_embed_choice(&self.cfg.model_dir, id)?;
+        self.embed_id = id.to_string();
+        self.attach_store(clip)?;
+        self.note(format!(
+            "Using {}. Saved embeddings were cleared and will be built again.",
+            spec.label
+        ));
+        Ok(true)
+    }
+
+    fn trial_folder(&self) -> Option<String> {
+        if let Some(trial) = &self.trial {
+            if !trial.folder.is_empty() {
+                return Some(trial.folder.clone());
+            }
+        }
+        let text = std::fs::read_to_string(self.cfg.data_dir.join("siglip2-folder.txt")).ok()?;
+        let folder = text.trim();
+        if folder.is_empty() {
+            None
+        } else {
+            Some(folder.to_string())
+        }
+    }
+
+    fn ensure_siglip(&mut self) -> Result<()> {
+        if self.trial.is_some() {
+            return Ok(());
+        }
+        if self.frozen {
+            return Err(anyhow!("Restart the app before loading SigLIP 2."));
+        }
+        let id = "siglip2-base";
+        if !models::embed_installed(&self.cfg.model_dir, id) {
+            return Err(anyhow!("SigLIP 2 is not downloaded"));
+        }
+        let env = match self.env.clone() {
+            Some(env) => env,
+            None => {
+                let env = runtime::environment(self.cfg.cuda)?;
+                self.env = Some(env.clone());
+                env
+            }
+        };
+        let dir = models::embed_dir(&self.cfg.model_dir, id);
+        let clip = self.load_clip(&env, id, &dir, self.cfg.cuda)?;
+        let store = Store::open(&self.cfg.data_dir.join("embeddings-siglip2.bin"), clip.dim())?;
+        let folder = std::fs::read_to_string(self.cfg.data_dir.join("siglip2-folder.txt")).unwrap_or_default();
+        self.trial = Some(SiglipTrial {
+            clip,
+            store,
+            folder: folder.trim().to_string(),
+        });
+        Ok(())
+    }
+
+    fn labeled_hits(&self, ranked: &[(i64, f32)], limit: usize, label: &str) -> Result<Vec<Hit>> {
+        let mut hits = Vec::new();
+        for (id, score) in ranked.iter().take(limit) {
+            let Ok(row) = self.db.get(*id) else { continue };
+            if !row.present {
+                continue;
+            }
+            let body = self.db.ocr_body(*id)?.unwrap_or_default();
+            let body: String = body.chars().take(80).collect();
+            let snippet = if body.is_empty() {
+                label.to_string()
+            } else {
+                format!("{label} · {body}")
+            };
+            hits.push(Hit {
+                id: *id,
+                path: row.path,
+                rel: row.rel,
+                thumb: row.thumb,
+                snippet,
+                score: *score,
+                semantic: true,
+                width: row.width,
+                height: row.height,
+            });
+        }
+        Ok(hits)
+    }
+
+    fn compare_trial(&mut self, query: &str, clip_vector: &[f32], folder: &str, limit: usize) -> Result<Vec<Hit>> {
+        self.ensure_siglip()?;
+        let ids = self.db.ids_under(folder)?;
+        let clip_ranked = self
+            .store
+            .as_ref()
+            .map(|store| store.score_ids(clip_vector, &ids))
+            .unwrap_or_default();
+        let siglip_query = {
+            let trial = self.trial.as_mut().ok_or_else(|| anyhow!("SigLIP 2 is not loaded"))?;
+            trial.clip.text(query)?
+        };
+        let siglip_ranked = self
+            .trial
+            .as_ref()
+            .ok_or_else(|| anyhow!("SigLIP 2 is not loaded"))?
+            .store
+            .score_ids(&siglip_query, &ids);
+        let mut hits = self.labeled_hits(&clip_ranked, limit, "CLIP")?;
+        hits.extend(self.labeled_hits(&siglip_ranked, limit, "SigLIP 2")?);
+        Ok(hits)
+    }
+
+    /// Embed `folder` with SigLIP 2. The CLIP library file is not touched.
+    pub fn try_siglip_folder(&mut self, folder: &Path) -> Result<()> {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (ev_tx, ev_rx) = mpsc::channel();
+        thread::spawn(move || {
+            while let Ok(event) = ev_rx.recv() {
+                match event {
+                    Event::Note(message) | Event::Error(message) => eprintln!("{message}"),
+                    Event::Progress(progress) => {
+                        eprintln!("{}/{} {}", progress.done, progress.total, progress.path);
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let pause = AtomicBool::new(false);
+        let cancel = AtomicBool::new(false);
+        let mut deferred = std::collections::VecDeque::new();
+        let result = trial_siglip(self, folder, &cmd_rx, &ev_tx, &pause, &cancel, &mut deferred);
+        drop(cmd_tx);
+        result
     }
 
     fn note(&mut self, message: impl Into<String>) {
@@ -811,6 +1013,9 @@ pub enum Cmd {
     RemoveFromCollection { collection: i64, file: i64 },
     BuildPreviews,
     FetchModels,
+    UseEmbedModel(String),
+    /// Embed one folder with SigLIP 2 without replacing the CLIP library.
+    TrialSiglip(std::path::PathBuf),
     RetryErrors,
     SetDetLimit(u32),
     SetCuda(bool),
@@ -1050,6 +1255,46 @@ fn dispatch(
             }
             send_shelf(engine, ev);
         }
+        Cmd::UseEmbedModel(id) => {
+            let root = engine.cfg.model_dir.clone();
+            let mut failed = models::embed_spec(&id).is_none();
+            if failed {
+                let _ = ev.send(Event::Error(format!("unknown embedding model {id}")));
+            } else if !models::embed_installed(&root, &id) {
+                if let Err(err) = models::fetch_embed(&root, &id, |msg| {
+                    let _ = ev.send(Event::Note(msg.to_string()));
+                }) {
+                    let _ = ev.send(Event::Error(format!("{err:#}")));
+                    failed = true;
+                }
+            }
+            if failed {
+                let _ = ev.send(Event::Idle);
+            } else {
+                match engine.switch_embed_model(&id) {
+                    Ok(true) => {
+                        let _ = ev.send(Event::Ready(engine.ready_info()));
+                    }
+                    Ok(false) => {
+                        let _ = ev.send(Event::Idle);
+                    }
+                    Err(err) => {
+                        let _ = ev.send(Event::Error(format!("{err:#}")));
+                        let _ = ev.send(Event::Idle);
+                    }
+                }
+            }
+        }
+        Cmd::TrialSiglip(folder) => {
+            match trial_siglip(engine, &folder, rx, ev, pause, cancel, deferred) {
+                Ok(()) => {}
+                Err(err) => {
+                    let _ = ev.send(Event::Error(format!("{err:#}")));
+                }
+            }
+            let _ = ev.send(Event::Idle);
+            send_shelf(engine, ev);
+        }
         Cmd::FetchModels => {
             match engine.fetch_models() {
                 Ok(messages) => {
@@ -1213,7 +1458,9 @@ fn preview_controlled(
             }));
             drain_interactive(engine, rx, ev, cancel, deferred);
             if cancel.load(Ordering::Relaxed)
-                || deferred.iter().any(|cmd| matches!(cmd, Cmd::IndexPath(_) | Cmd::IndexAll | Cmd::Shutdown))
+                || deferred.iter().any(|cmd| {
+                    matches!(cmd, Cmd::IndexPath(_) | Cmd::IndexAll | Cmd::Shutdown | Cmd::UseEmbedModel(_))
+                })
             {
                 stop.store(true, Ordering::Relaxed);
             }
@@ -1347,7 +1594,12 @@ fn duplicates_yielding(
             || deferred.iter().any(|cmd| {
                 matches!(
                     cmd,
-                    Cmd::Duplicates { .. } | Cmd::Shutdown | Cmd::IndexPath(_) | Cmd::IndexAll
+                    Cmd::Duplicates { .. }
+                        | Cmd::Shutdown
+                        | Cmd::IndexPath(_)
+                        | Cmd::IndexAll
+                        | Cmd::UseEmbedModel(_)
+                        | Cmd::TrialSiglip(_)
                 )
             })
     };
@@ -1393,6 +1645,90 @@ fn duplicates_yielding(
         }
     }
     Ok(Some(hits))
+}
+
+fn trial_siglip(
+    engine: &mut Engine,
+    folder: &std::path::Path,
+    rx: &Receiver<Cmd>,
+    ev: &Sender<Event>,
+    pause: &AtomicBool,
+    cancel: &AtomicBool,
+    deferred: &mut std::collections::VecDeque<Cmd>,
+) -> Result<()> {
+    let folder = folder.to_string_lossy().trim_end_matches('/').to_string();
+    let root = engine.cfg.model_dir.clone();
+    if !models::embed_installed(&root, "siglip2-base") {
+        models::fetch_embed(&root, "siglip2-base", |msg| {
+            let _ = ev.send(Event::Note(msg.to_string()));
+        })?;
+    }
+    engine.ensure_siglip()?;
+    if let Some(trial) = engine.trial.as_mut() {
+        trial.folder = folder.clone();
+    }
+    std::fs::write(engine.cfg.data_dir.join("siglip2-folder.txt"), format!("{folder}\n"))?;
+    let ids = engine.db.ids_under(&folder)?;
+    if ids.is_empty() {
+        engine.note("That folder has no indexed photos. Browse it first. CLIP embeddings were not changed.");
+        return Ok(());
+    }
+    let _ = ev.send(Event::Note(format!(
+        "Trying SigLIP 2 on {} photos in {folder}. CLIP embeddings stay.",
+        ids.len()
+    )));
+    let total = ids.len() as u32;
+    let mut finished = 0u32;
+    for (index, id) in ids.iter().copied().enumerate() {
+        while pause.load(Ordering::Relaxed) && !cancel.load(Ordering::Relaxed) {
+            drain_interactive(engine, rx, ev, cancel, deferred);
+            thread::sleep(Duration::from_millis(40));
+        }
+        if cancel.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        drain_interactive(engine, rx, ev, cancel, deferred);
+        if deferred.iter().any(|cmd| matches!(cmd, Cmd::Shutdown | Cmd::TrialSiglip(_))) {
+            return Ok(());
+        }
+        let already = engine.trial.as_ref().map(|trial| trial.store.contains(id)).unwrap_or(false);
+        let path = engine.db.get(id)?.path;
+        if !already {
+            match imageutil::read_photo(std::path::Path::new(&path), PREVIEW_WAIT_SECS) {
+                imageutil::PhotoRead::Bytes(bytes) => match imageutil::decode(&bytes) {
+                    Ok(decoded) => {
+                        let vector = {
+                            let trial = engine.trial.as_mut().ok_or_else(|| anyhow!("SigLIP 2 is not loaded"))?;
+                            trial.clip.image(&decoded.rgb)?
+                        };
+                        engine
+                            .trial
+                            .as_mut()
+                            .ok_or_else(|| anyhow!("SigLIP 2 is not loaded"))?
+                            .store
+                            .put(id, &vector)?;
+                        finished += 1;
+                    }
+                    Err(err) => engine.note(format!("{path}: {err}")),
+                },
+                imageutil::PhotoRead::Unread | imageutil::PhotoRead::RemoteFailed => {
+                    engine.note(format!("{path} was not read for the SigLIP 2 trial"));
+                }
+            }
+        }
+        let _ = ev.send(Event::Progress(Progress {
+            done: index as u32 + 1,
+            total,
+            path,
+            paused: false,
+            embedded: false,
+            recognized: false,
+        }));
+    }
+    engine.note(format!(
+        "SigLIP 2 embedded {finished} new photos. A semantic search lists CLIP and SigLIP 2 for this folder. The main library was not changed."
+    ));
+    Ok(())
 }
 
 fn drain_interactive(

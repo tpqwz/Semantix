@@ -348,6 +348,19 @@ impl Library {
             .map_err(|err| anyhow!("file {id}: {err}"))
     }
 
+    /// Present photos inside `folder`, including the folder path itself.
+    pub fn ids_under(&self, folder: &str) -> Result<Vec<i64>> {
+        let folder = folder.trim_end_matches('/');
+        let child = format!("{folder}/%");
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM files WHERE present=1 AND (path=?1 OR path LIKE ?2) ORDER BY id",
+        )?;
+        let ids = stmt
+            .query_map(params![folder, child], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<i64>>>()?;
+        Ok(ids)
+    }
+
     pub fn id_by_path(&self, path: &str) -> Result<Option<i64>> {
         Ok(self
             .conn
@@ -866,6 +879,25 @@ mod tests {
         assert!(!hits[0].snippet.is_empty());
         let by_name = db.search_fts(&crate::search::fts_query("Alice"), 10).unwrap();
         assert_eq!(by_name.len(), 1);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn ids_under_keeps_the_folder_and_not_a_prefix_lookalike() {
+        let (dir, mut db) = library();
+        let root = db.add_root("/photos").unwrap();
+        db.rescan(
+            root,
+            &[
+                ScanFile { path: "/photos/trip/a.jpg".into(), rel: "trip/a.jpg".into(), size: 1, mtime_ns: 1 },
+                ScanFile { path: "/photos/trip-extra/b.jpg".into(), rel: "trip-extra/b.jpg".into(), size: 1, mtime_ns: 1 },
+            ],
+        )
+        .unwrap();
+        let ids = db.ids_under("/photos/trip").unwrap();
+        assert_eq!(ids.len(), 1);
+        let row = db.get(ids[0]).unwrap();
+        assert_eq!(row.path, "/photos/trip/a.jpg");
         let _ = std::fs::remove_dir_all(dir);
     }
 

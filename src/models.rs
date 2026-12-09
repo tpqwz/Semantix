@@ -58,6 +58,241 @@ pub const FILES: &[ModelFile] = &[
     },
 ];
 
+const CLIP_B32: &[ModelFile] = &[
+    ModelFile {
+        name: "vocab.json",
+        url: "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/vocab.json",
+        sha256: "5047b556ce86ccaf6aa22b3ffccfc52d391ea4accdab9c2f2407da5b742d4363",
+    },
+    ModelFile {
+        name: "merges.txt",
+        url: "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/merges.txt",
+        sha256: "9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a",
+    },
+    ModelFile {
+        name: "vision.onnx",
+        url: "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/onnx/vision_model_quantized.onnx",
+        sha256: "583fd1110a514667812fee7d684952aaf82a99b959760c8d7dca7e0ab9839299",
+    },
+    ModelFile {
+        name: "text.onnx",
+        url: "https://huggingface.co/Xenova/clip-vit-base-patch32/resolve/main/onnx/text_model_quantized.onnx",
+        sha256: "73baab855d406190da9faa498cfedf65f15cf309f4cc7385b7b032e6d08e5c3a",
+    },
+];
+
+const CLIP_B16: &[ModelFile] = &[
+    ModelFile {
+        name: "vocab.json",
+        url: "https://huggingface.co/Xenova/clip-vit-base-patch16/resolve/main/vocab.json",
+        sha256: "5047b556ce86ccaf6aa22b3ffccfc52d391ea4accdab9c2f2407da5b742d4363",
+    },
+    ModelFile {
+        name: "merges.txt",
+        url: "https://huggingface.co/Xenova/clip-vit-base-patch16/resolve/main/merges.txt",
+        sha256: "9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a",
+    },
+    ModelFile {
+        name: "vision.onnx",
+        url: "https://huggingface.co/Xenova/clip-vit-base-patch16/resolve/main/onnx/vision_model_quantized.onnx",
+        sha256: "44eece4fe5fe4e0359a88268a327adf758633a1aade3917690b952bef1501f96",
+    },
+    ModelFile {
+        name: "text.onnx",
+        url: "https://huggingface.co/Xenova/clip-vit-base-patch16/resolve/main/onnx/text_model_quantized.onnx",
+        sha256: "9106b51e6c663a56b99182ec617c2b3d53577b037e7e24a7717eb78048a0c97a",
+    },
+];
+
+pub struct EmbedModel {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub detail: &'static str,
+    /// Side length when the ONNX graph does not record one.
+    pub image_side: u32,
+    pub family: EmbedFamily,
+    files: &'static [ModelFile],
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EmbedFamily {
+    /// OpenAI CLIP: byte-level BPE, 77 tokens, CLIP image normalization.
+    Clip,
+    /// SigLIP 2: Gemma tokenizer, 64 tokens, image values scaled around one half.
+    Siglip,
+}
+
+/// Embedding models the app can download and run. They share the CLIP
+/// preprocessing already in the program. A different id is a different
+/// vector space, so the saved embeddings are rebuilt on a switch.
+const CLIP_L14: &[ModelFile] = &[
+    ModelFile {
+        name: "vocab.json",
+        url: "https://huggingface.co/Xenova/clip-vit-large-patch14/resolve/main/vocab.json",
+        sha256: "5047b556ce86ccaf6aa22b3ffccfc52d391ea4accdab9c2f2407da5b742d4363",
+    },
+    ModelFile {
+        name: "merges.txt",
+        url: "https://huggingface.co/Xenova/clip-vit-large-patch14/resolve/main/merges.txt",
+        sha256: "9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a",
+    },
+    ModelFile {
+        name: "vision.onnx",
+        url: "https://huggingface.co/Xenova/clip-vit-large-patch14/resolve/main/onnx/vision_model_quantized.onnx",
+        sha256: "9a658de8944a2001719beabf6c5030cfe7b3dc80e85983f69fc648d6b4d7ec0f",
+    },
+    ModelFile {
+        name: "text.onnx",
+        url: "https://huggingface.co/Xenova/clip-vit-large-patch14/resolve/main/onnx/text_model_quantized.onnx",
+        sha256: "6d31c7a212681c3918d78193b6b4f98c70fe540577f9a0a57fe7ba8c7439244c",
+    },
+];
+
+const CLIP_L14_336: &[ModelFile] = &[
+    ModelFile {
+        name: "vocab.json",
+        url: "https://huggingface.co/Xenova/clip-vit-large-patch14-336/resolve/main/vocab.json",
+        sha256: "5047b556ce86ccaf6aa22b3ffccfc52d391ea4accdab9c2f2407da5b742d4363",
+    },
+    ModelFile {
+        name: "merges.txt",
+        url: "https://huggingface.co/Xenova/clip-vit-large-patch14-336/resolve/main/merges.txt",
+        sha256: "9fd691f7c8039210e0fced15865466c65820d09b63988b0174bfe25de299051a",
+    },
+    ModelFile {
+        name: "vision.onnx",
+        url: "https://huggingface.co/Xenova/clip-vit-large-patch14-336/resolve/main/onnx/vision_model_quantized.onnx",
+        sha256: "ee6c57374a9450be119b3c9f8768ff52ea27bfa521482b0eedeaa90b59a2ba9b",
+    },
+    ModelFile {
+        name: "text.onnx",
+        url: "https://huggingface.co/Xenova/clip-vit-large-patch14-336/resolve/main/onnx/text_model_quantized.onnx",
+        sha256: "e15106084b59672f1c39a2d5db13eeb7669be5ebf6ad6f7c4f91f717339cdcf1",
+    },
+];
+
+const SIGLIP2: &[ModelFile] = &[
+    ModelFile {
+        name: "tokenizer.json",
+        url: "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/main/tokenizer.json",
+        sha256: "cb9140fae3ac5122c972d37adf83e1248471a38147ad76f8215c8872c6fd8322",
+    },
+    ModelFile {
+        name: "vision.onnx",
+        url: "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/main/onnx/vision_model_quantized.onnx",
+        sha256: "5f2b401c1a4fc095702a5d45348e17ad46c4f87064085365b43c6e8eaa5c0070",
+    },
+    ModelFile {
+        name: "text.onnx",
+        url: "https://huggingface.co/onnx-community/siglip2-base-patch16-224-ONNX/resolve/main/onnx/text_model_quantized.onnx",
+        sha256: "3a0603d3a00c05a80a6ded4743c16aaac7b1e62cdcc7e362e7ce418659b96400",
+    },
+];
+
+pub const EMBED_MODELS: &[EmbedModel] = &[
+    EmbedModel {
+        id: "clip-vit-b32",
+        label: "CLIP ViT-B/32",
+        detail: "Fastest. 224 pixels, 512 numbers. About 150 MB.",
+        image_side: 224,
+        family: EmbedFamily::Clip,
+        files: CLIP_B32,
+    },
+    EmbedModel {
+        id: "clip-vit-b16",
+        label: "CLIP ViT-B/16",
+        detail: "Finer patches. 224 pixels, 512 numbers. About 150 MB.",
+        image_side: 224,
+        family: EmbedFamily::Clip,
+        files: CLIP_B16,
+    },
+    EmbedModel {
+        id: "clip-vit-l14",
+        label: "CLIP ViT-L/14",
+        detail: "Larger model. 224 pixels, 768 numbers. About 430 MB.",
+        image_side: 224,
+        family: EmbedFamily::Clip,
+        files: CLIP_L14,
+    },
+    EmbedModel {
+        id: "clip-vit-l14-336",
+        label: "CLIP ViT-L/14 336",
+        detail: "Largest input. 336 pixels, 768 numbers. About 430 MB.",
+        image_side: 336,
+        family: EmbedFamily::Clip,
+        files: CLIP_L14_336,
+    },
+    EmbedModel {
+        id: "siglip2-base",
+        label: "SigLIP 2 base",
+        detail: "Scores a phrase against one photo. 224 pixels, 768 numbers. About 400 MB.",
+        image_side: 224,
+        family: EmbedFamily::Siglip,
+        files: SIGLIP2,
+    },
+];
+
+const DEFAULT_EMBED: &str = "clip-vit-b32";
+
+pub fn embed_spec(id: &str) -> Option<&'static EmbedModel> {
+    EMBED_MODELS.iter().find(|model| model.id == id)
+}
+
+pub fn embed_choice(root: &Path) -> String {
+    let path = root.join("embedding-model");
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let id = text.trim();
+    if embed_spec(id).is_some() {
+        id.to_string()
+    } else {
+        DEFAULT_EMBED.to_string()
+    }
+}
+
+pub fn set_embed_choice(root: &Path, id: &str) -> Result<()> {
+    if embed_spec(id).is_none() {
+        return Err(anyhow!("unknown embedding model {id}"));
+    }
+    std::fs::create_dir_all(root)?;
+    std::fs::write(root.join("embedding-model"), format!("{id}\n"))?;
+    Ok(())
+}
+
+/// ViT-B/32 stays in the model root so an existing install keeps working.
+/// Every other model has its own directory.
+pub fn embed_dir(root: &Path, id: &str) -> PathBuf {
+    if id == DEFAULT_EMBED {
+        root.to_path_buf()
+    } else {
+        root.join(id)
+    }
+}
+
+pub fn embed_installed(root: &Path, id: &str) -> bool {
+    let Some(spec) = embed_spec(id) else {
+        return false;
+    };
+    let dir = embed_dir(root, id);
+    spec.files.iter().all(|file| dir.join(file.name).is_file())
+}
+
+pub fn fetch_embed(root: &Path, id: &str, mut note: impl FnMut(&str)) -> Result<()> {
+    let spec = embed_spec(id).ok_or_else(|| anyhow!("unknown embedding model {id}"))?;
+    let dir = embed_dir(root, id);
+    std::fs::create_dir_all(&dir)?;
+    for file in spec.files {
+        let dest = dir.join(file.name);
+        if dest.is_file() && hash_of(&dest).ok().as_deref() == Some(file.sha256) {
+            note(&format!("{} already matches", file.name));
+            continue;
+        }
+        note(&format!("downloading {} ({})", file.name, spec.label));
+        download(&dest, file)?;
+        note(&format!("verified {}", file.name));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug)]
 pub struct ModelStatus {
     pub ocr: bool,
@@ -151,5 +386,42 @@ pub fn file_sig(path: &Path) -> String {
     match std::fs::metadata(path) {
         Ok(meta) => format!("{}:{}", meta.len(), crate::imageutil::mtime_ns(&meta)),
         Err(_) => "missing".to_string(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch() -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "semantix-models-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    #[test]
+    fn a_missing_choice_is_vit_b32_in_the_model_root() {
+        let dir = scratch();
+        assert_eq!(embed_choice(&dir), "clip-vit-b32");
+        assert_eq!(embed_dir(&dir, "clip-vit-b32"), dir);
+        assert!(!embed_installed(&dir, "clip-vit-b32"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_saved_choice_points_at_that_models_directory() {
+        let dir = scratch();
+        set_embed_choice(&dir, "clip-vit-b16").unwrap();
+        assert_eq!(embed_choice(&dir), "clip-vit-b16");
+        assert_eq!(embed_dir(&dir, "clip-vit-b16"), dir.join("clip-vit-b16"));
+        assert!(set_embed_choice(&dir, "not-a-model").is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

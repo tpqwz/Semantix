@@ -5,6 +5,7 @@ use crate::config::{self, Config};
 use crate::db::{self, Detail, Item, Library, Stats};
 use crate::engine::{self, Cmd, Event, Handle, Progress, Shelf};
 use crate::imageutil;
+use crate::models;
 use crate::search::{self, Hit, Mode};
 use anyhow::{anyhow, Result};
 use eframe::egui;
@@ -89,6 +90,7 @@ struct GalleryApp {
     notes: Vec<String>,
     ocr_ready: bool,
     clip_ready: bool,
+    embed_model: String,
     runtime: String,
     tab: Tab,
     query: String,
@@ -100,6 +102,7 @@ struct GalleryApp {
     viewer: bool,
     viewer_tex: Option<egui::TextureHandle>,
     viewer_for: Option<i64>,
+    viewer_load: ViewerLoad,
     progress: Option<Progress>,
     running: bool,
     gen: u64,
@@ -146,6 +149,7 @@ impl GalleryApp {
             notes: Vec::new(),
             ocr_ready: false,
             clip_ready: false,
+            embed_model: "clip-vit-b32".to_string(),
             runtime: String::new(),
             tab: Tab::Library,
             query: String::new(),
@@ -158,6 +162,7 @@ impl GalleryApp {
             viewer: false,
             viewer_tex: None,
             viewer_for: None,
+            viewer_load: ViewerLoad::new(),
             progress: None,
             running: false,
             gen: 0,
@@ -201,6 +206,7 @@ impl GalleryApp {
                     }
                     self.ocr_ready = info.ocr;
                     self.clip_ready = info.clip;
+                    self.embed_model = info.embed_model;
                     self.runtime = info.runtime;
                     self.data_dir = info.data_dir;
                     self.model_dir = info.model_dir;
@@ -473,7 +479,7 @@ impl GalleryApp {
     fn open_frame(&mut self, id: i64) {
         self.load_detail(id);
         if self.viewer {
-            self.viewer_for = None;
+            self.show_known_thumb(id);
         }
     }
 
@@ -513,7 +519,7 @@ impl GalleryApp {
         self.load_detail(id);
         self.follow = Some(id);
         if self.viewer {
-            self.viewer_for = None;
+            self.show_known_thumb(id);
         }
     }
 
@@ -605,9 +611,40 @@ impl GalleryApp {
         None
     }
 
+    fn show_known_thumb(&mut self, id: i64) {
+        self.viewer_for = None;
+        self.viewer_tex = self.textures.map.get(&id).cloned();
+    }
+
+    fn take_viewer(&mut self, ctx: &egui::Context) {
+        while let Ok(done) = self.viewer_load.rx.try_recv() {
+            if self.viewer_load.pending == Some(done.id) {
+                self.viewer_load.pending = None;
+            }
+            if !self.viewer || self.selected != Some(done.id) {
+                continue;
+            }
+            if let Some(image) = done.image {
+                let color = egui::ColorImage::from_rgb([image.width() as usize, image.height() as usize], image.as_raw());
+                self.viewer_tex = Some(ctx.load_texture(format!("view-{}", done.id), color, egui::TextureOptions::LINEAR));
+            }
+            self.viewer_for = Some(done.id);
+            ctx.request_repaint();
+        }
+        if self.viewer_load.pending.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(40));
+        }
+    }
+
     fn ensure_viewer(&mut self, ctx: &egui::Context) {
         let Some(id) = self.selected else { return };
         if self.viewer_for == Some(id) {
+            return;
+        }
+        if self.viewer_tex.is_none() {
+            self.viewer_tex = self.textures.map.get(&id).cloned();
+        }
+        if self.viewer_load.pending.is_some() {
             return;
         }
         let path = self
@@ -617,12 +654,16 @@ impl GalleryApp {
             .map(|detail| detail.path.clone())
             .or_else(|| self.cards.iter().find(|card| card.id == id).map(|card| card.path.clone()));
         let Some(path) = path else { return };
-        let Ok(bytes) = std::fs::read(&path) else { return };
-        let Ok(decoded) = imageutil::decode(&bytes) else { return };
-        let fitted = imageutil::fit(&decoded.rgb, 1500);
-        let color = egui::ColorImage::from_rgb([fitted.width() as usize, fitted.height() as usize], fitted.as_raw());
-        self.viewer_tex = Some(ctx.load_texture(format!("view-{id}"), color, egui::TextureOptions::LINEAR));
-        self.viewer_for = Some(id);
+        self.viewer_load.pending = Some(id);
+        let tx = self.viewer_load.tx.clone();
+        thread::spawn(move || {
+            let image = match imageutil::read_photo(Path::new(&path), 20) {
+                imageutil::PhotoRead::Bytes(bytes) => imageutil::decode(&bytes).ok().map(|decoded| imageutil::fit(&decoded.rgb, 1500)),
+                imageutil::PhotoRead::Unread | imageutil::PhotoRead::RemoteFailed => None,
+            };
+            let _ = tx.send(ViewerDone { id, image });
+        });
+        ctx.request_repaint_after(Duration::from_millis(40));
     }
 }
 
@@ -653,6 +694,7 @@ impl eframe::App for GalleryApp {
             ctx.request_repaint_after(Duration::from_millis(200));
         }
         self.pump();
+        self.take_viewer(ctx);
         self.dropped(ctx);
         let semantic = matches!(self.tab, Tab::Semantic | Tab::Hybrid);
         if self.query_dirty && semantic {
@@ -819,7 +861,7 @@ impl GalleryApp {
             if duplicates {
                 needle.is_empty() || named.contains(&hit.snippet)
             } else {
-                keep_match(hit.score, hit.semantic, floor)
+                trial_row(&hit.snippet) || keep_match(hit.score, hit.semantic, floor)
             }
         });
         self.cards = hits.cloned().map(card_from_hit).collect();
@@ -1025,7 +1067,7 @@ impl GalleryApp {
                 if response.double_clicked() {
                     self.load_detail(card.id);
                     self.viewer = true;
-                    self.viewer_for = None;
+                    self.show_known_thumb(card.id);
                 } else if response.clicked() {
                     self.load_detail(card.id);
                 }
@@ -1066,7 +1108,7 @@ impl GalleryApp {
         if response.double_clicked() {
             self.load_detail(card.id);
             self.viewer = true;
-            self.viewer_for = None;
+            self.show_known_thumb(card.id);
         } else if response.clicked() {
             self.load_detail(card.id);
         }
@@ -1090,7 +1132,7 @@ impl GalleryApp {
             });
         });
         let Some(texture) = self.viewer_tex.clone() else {
-            ui.label("No preview");
+            ui.label(if self.viewer_load.pending.is_some() { "Opening…" } else { "No preview" });
             return;
         };
         let size = texture.size_vec2();
@@ -1179,13 +1221,39 @@ impl GalleryApp {
             ui.separator();
             ui.strong("Settings");
             ui.label("Embedding model");
-            ui.label(egui::RichText::new("CLIP ViT-B/32").strong());
             ui.label(
-                egui::RichText::new(
-                    "Matches a phrase to a photo. SigLIP is stronger at that, and switching to it means building the embeddings again.",
-                )
-                .small()
-                .weak(),
+                egui::RichText::new("Choosing another one downloads it if needed and rebuilds the photo embeddings.")
+                    .small()
+                    .weak(),
+            );
+            for model in models::EMBED_MODELS {
+                let installed = models::embed_installed(&self.model_dir, model.id);
+                let active = self.embed_model == model.id;
+                let title = if active {
+                    format!("{} · in use", model.label)
+                } else if installed {
+                    model.label.to_string()
+                } else {
+                    format!("Download {}", model.label)
+                };
+                if ui.add_enabled(!active && !self.running, egui::Button::new(title)).clicked() {
+                    self.running = true;
+                    self.error = None;
+                    self.handle.send(Cmd::UseEmbedModel(model.id.to_string()));
+                }
+                fitted(ui, model.detail);
+            }
+            if ui.add_enabled(!self.running, egui::Button::new("Try SigLIP 2 on a folder")).clicked() {
+                if let Some(path) = rfd::FileDialog::new().set_title("Try SigLIP 2").pick_folder() {
+                    self.running = true;
+                    self.error = None;
+                    self.handle.send(Cmd::TrialSiglip(path));
+                }
+            }
+            ui.label(
+                egui::RichText::new("Embeds that folder with SigLIP 2. A semantic search then lists CLIP and SigLIP 2 for those photos. The saved library stays.")
+                    .small()
+                    .weak(),
             );
             ui.label("Match strictness");
             if ui
@@ -1305,7 +1373,9 @@ impl GalleryApp {
         }
         if ui.input(|input| input.key_pressed(egui::Key::Enter)) && self.selected.is_some() && !self.viewer {
             self.viewer = true;
-            self.viewer_for = None;
+            if let Some(id) = self.selected {
+                self.show_known_thumb(id);
+            }
         }
         let cols = self.cols.max(1) as isize;
         if self.viewer {
@@ -1420,6 +1490,24 @@ fn card_note(card: &Card) -> String {
 }
 
 /// Scroll offset that puts `row` inside the viewport. `None` when it is already visible.
+struct ViewerDone {
+    id: i64,
+    image: Option<image::RgbImage>,
+}
+
+struct ViewerLoad {
+    tx: Sender<ViewerDone>,
+    rx: Receiver<ViewerDone>,
+    pending: Option<i64>,
+}
+
+impl ViewerLoad {
+    fn new() -> Self {
+        let (tx, rx) = mpsc::channel();
+        Self { tx, rx, pending: None }
+    }
+}
+
 struct PreviewDone {
     id: i64,
     image: Option<image::RgbImage>,
@@ -1452,6 +1540,10 @@ fn push_log_line(log: &mut Vec<String>, line: String) {
         let extra = log.len() - 500;
         log.drain(0..extra);
     }
+}
+
+fn trial_row(snippet: &str) -> bool {
+    snippet == "CLIP" || snippet.starts_with("CLIP · ") || snippet == "SigLIP 2" || snippet.starts_with("SigLIP 2 · ")
 }
 
 fn keep_match(score: f32, semantic: bool, floor: f32) -> bool {

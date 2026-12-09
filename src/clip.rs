@@ -25,13 +25,35 @@ pub struct Clip {
     text_name: String,
     vision_out: String,
     text_out: String,
-    tokenizer: Tokenizer,
+    words: Words,
     size: u32,
     dim: usize,
+    /// SigLIP scales pixel values around one half. CLIP uses its own mean and spread.
+    half_norm: bool,
+}
+
+enum Words {
+    Clip(Tokenizer),
+    Siglip(tokenizers::Tokenizer),
 }
 
 impl Clip {
     pub fn load(env: &ort::environment::Environment, dir: &Path, cuda: bool) -> Result<Self> {
+        Self::load_family(env, dir, cuda, 224, models::EmbedFamily::Clip)
+    }
+
+    /// `fallback_side` is used when the vision graph leaves its input size unset.
+    pub fn load_sized(env: &ort::environment::Environment, dir: &Path, cuda: bool, fallback_side: u32) -> Result<Self> {
+        Self::load_family(env, dir, cuda, fallback_side, models::EmbedFamily::Clip)
+    }
+
+    pub fn load_family(
+        env: &ort::environment::Environment,
+        dir: &Path,
+        cuda: bool,
+        fallback_side: u32,
+        family: models::EmbedFamily,
+    ) -> Result<Self> {
         let vision = runtime::open_session(env, &dir.join("vision.onnx"), cuda)?;
         let text = runtime::open_session(env, &dir.join("text.onnx"), cuda)?;
         let vision_name = first_name(vision.inputs()).ok_or_else(|| anyhow!("CLIP vision has no inputs"))?;
@@ -45,13 +67,39 @@ impl Clip {
         let side_w = positive_dim(&in_shape, 3);
         let size = match (side_h, side_w) {
             (Some(h), Some(w)) if h == w => h as u32,
-            _ => 224,
+            _ => fallback_side.max(32),
         };
         let vision_out = embed_name(vision.outputs()).unwrap_or_else(|| vision_name.clone());
         let text_out = embed_name(text.outputs()).unwrap_or_else(|| text_name.clone());
         let out_shape = tensor_shape(vision.outputs().iter().find(|o| o.name() == vision_out).unwrap_or(&vision.outputs()[0]).dtype());
         let dim = positive_dim(&out_shape, 1).unwrap_or(512);
-        let tokenizer = Tokenizer::load(&dir.join("vocab.json"), &dir.join("merges.txt"))?;
+        let (words, half_norm) = match family {
+            models::EmbedFamily::Clip => {
+                let tokenizer = Tokenizer::load(&dir.join("vocab.json"), &dir.join("merges.txt"))?;
+                (Words::Clip(tokenizer), false)
+            }
+            models::EmbedFamily::Siglip => {
+                let mut tokenizer = tokenizers::Tokenizer::from_file(dir.join("tokenizer.json"))
+                    .map_err(|err| anyhow!("SigLIP tokenizer: {err}"))?;
+                tokenizer.with_padding(Some(tokenizers::PaddingParams {
+                    strategy: tokenizers::PaddingStrategy::Fixed(64),
+                    direction: tokenizers::PaddingDirection::Right,
+                    pad_to_multiple_of: None,
+                    pad_id: 0,
+                    pad_type_id: 0,
+                    pad_token: "<pad>".to_string(),
+                }));
+                tokenizer
+                    .with_truncation(Some(tokenizers::TruncationParams {
+                        max_length: 64,
+                        strategy: tokenizers::TruncationStrategy::LongestFirst,
+                        stride: 0,
+                        direction: tokenizers::TruncationDirection::Right,
+                    }))
+                    .map_err(|err| anyhow!("SigLIP truncation: {err}"))?;
+                (Words::Siglip(tokenizer), true)
+            }
+        };
         Ok(Self {
             vision,
             text,
@@ -59,29 +107,57 @@ impl Clip {
             text_name,
             vision_out,
             text_out,
-            tokenizer,
+            words,
             size,
             dim,
+            half_norm,
         })
     }
 
     pub fn stamp(dir: &Path) -> String {
+        let words = if dir.join("tokenizer.json").is_file() {
+            format!("tokenizer={}", models::file_sig(&dir.join("tokenizer.json")))
+        } else {
+            format!(
+                "vocab={};merges={}",
+                models::file_sig(&dir.join("vocab.json")),
+                models::file_sig(&dir.join("merges.txt"))
+            )
+        };
         format!(
-            "vision={};text={};vocab={};merges={}",
+            "vision={};text={};{words}",
             models::file_sig(&dir.join("vision.onnx")),
             models::file_sig(&dir.join("text.onnx")),
-            models::file_sig(&dir.join("vocab.json")),
-            models::file_sig(&dir.join("merges.txt")),
         )
+    }
+
+    pub fn image_side(&self) -> u32 {
+        self.size
     }
 
     pub fn dim(&self) -> u32 {
         self.dim as u32
     }
 
+    fn token_ids(&mut self, query: &str) -> Result<Vec<i64>> {
+        match &mut self.words {
+            Words::Clip(tokenizer) => Ok(tokenizer.encode(query)),
+            Words::Siglip(tokenizer) => {
+                let encoding = tokenizer
+                    .encode(query.to_lowercase(), true)
+                    .map_err(|err| anyhow!("SigLIP text: {err}"))?;
+                let ids: Vec<i64> = encoding.get_ids().iter().map(|id| i64::from(*id)).collect();
+                if ids.is_empty() {
+                    return Err(anyhow!("SigLIP produced no tokens"));
+                }
+                Ok(ids)
+            }
+        }
+    }
+
     pub fn text(&mut self, query: &str) -> Result<Vec<f32>> {
-        let ids = self.tokenizer.encode(query);
-        let array = Array2::from_shape_vec((1, CONTEXT), ids)?;
+        let ids = self.token_ids(query)?;
+        let array = Array2::from_shape_vec((1, ids.len()), ids)?;
         let tensor = Tensor::from_array(array).map_err(|err| anyhow!("text tensor: {err}"))?;
         let name = self.text_name.clone();
         let outputs = self
@@ -95,7 +171,7 @@ impl Clip {
 
     pub fn image(&mut self, image: &RgbImage) -> Result<Vec<f32>> {
         let cropped = clip_image(image, self.size);
-        let tensor = clip_tensor(&cropped);
+        let tensor = clip_tensor(&cropped, self.half_norm);
         let input = Tensor::from_array(tensor).map_err(|err| anyhow!("image tensor: {err}"))?;
         let name = self.vision_name.clone();
         let outputs = self
@@ -116,6 +192,7 @@ fn embed_name(outlets: &[ort::value::Outlet]) -> Option<String> {
     outlets
         .iter()
         .find(|outlet| outlet.name().to_ascii_lowercase().contains("embed"))
+        .or_else(|| outlets.iter().find(|outlet| outlet.name() == "pooler_output"))
         .map(|outlet| outlet.name().to_string())
 }
 
@@ -158,22 +235,27 @@ fn clip_image(image: &RgbImage, size: u32) -> RgbImage {
     image::imageops::crop_imm(&resized, x, y, size.min(resized.width()), size.min(resized.height())).to_image()
 }
 
-fn clip_tensor(image: &RgbImage) -> Array4<f32> {
+fn clip_tensor(image: &RgbImage, half_norm: bool) -> Array4<f32> {
     let height = image.height() as usize;
     let width = image.width() as usize;
     let mut dest = Array4::<f32>::zeros((1, 3, height, width));
     // Published OpenCLIP / OpenAI normalization. The extra digits are the
     // constants the model was trained with, kept as written.
     #[allow(clippy::excessive_precision)]
-    const MEAN: [f32; 3] = [0.48145466, 0.4578275, 0.40821073];
-    #[allow(clippy::excessive_precision)]
-    const STD: [f32; 3] = [0.26862954, 0.26130258, 0.27577711];
+    let (mean, std) = if half_norm {
+        ([0.5, 0.5, 0.5], [0.5, 0.5, 0.5])
+    } else {
+        (
+            [0.48145466, 0.4578275, 0.40821073],
+            [0.26862954, 0.26130258, 0.27577711],
+        )
+    };
     for y in 0..height {
         for x in 0..width {
             let pixel = image.get_pixel(x as u32, y as u32);
             for channel in 0..3 {
                 let value = pixel[channel] as f32 / 255.0;
-                dest[[0, channel, y, x]] = (value - MEAN[channel]) / STD[channel];
+                dest[[0, channel, y, x]] = (value - mean[channel]) / std[channel];
             }
         }
     }
@@ -373,5 +455,55 @@ mod tests {
         assert_eq!(ids[1], 1);
         assert_eq!(ids[2], 11);
         assert!(ids[3..].iter().all(|id| *id == 0));
+    }
+
+    #[test]
+    fn vit_b16_quantized_graph_opens_when_present() {
+        expect_clip(Path::new("/tmp/clip-b16"), 224, 512);
+    }
+
+    #[test]
+    fn vit_l14_quantized_graph_opens_when_present() {
+        expect_clip(Path::new("/tmp/clip-l14"), 224, 768);
+    }
+
+    #[test]
+    fn vit_l14_336_quantized_graph_opens_when_present() {
+        expect_clip(Path::new("/tmp/clip-l14-336"), 336, 768);
+    }
+
+    #[test]
+    fn siglip2_base_opens_when_present() {
+        let dir = Path::new("/tmp/more-models/siglip2");
+        if !dir.join("vision.onnx").is_file() {
+            return;
+        }
+        let env = crate::runtime::environment(false).expect("onnx");
+        let mut clip = Clip::load_family(&env, dir, false, 224, crate::models::EmbedFamily::Siglip).expect("load");
+        assert_eq!(clip.image_side(), 224);
+        assert_eq!(clip.dim(), 768);
+        let image = RgbImage::from_pixel(32, 48, image::Rgb([40, 80, 120]));
+        let image_vec = clip.image(&image).expect("image");
+        let text_vec = clip.text("a red square").expect("text");
+        assert_eq!(image_vec.len(), 768);
+        assert_eq!(text_vec.len(), 768);
+        let ids = clip.token_ids("a red square").expect("ids");
+        assert_eq!(ids.len(), 64);
+        assert_eq!(*ids.last().unwrap(), 0);
+        assert!(ids.contains(&1));
+    }
+
+    fn expect_clip(dir: &Path, side: u32, dim: usize) {
+        if !dir.join("vision.onnx").is_file() {
+            return;
+        }
+        let env = crate::runtime::environment(false).expect("onnx");
+        let mut clip = Clip::load_sized(&env, dir, false, side).expect("load");
+        assert_eq!(clip.image_side(), side, "graph input side");
+        let image = RgbImage::from_pixel(32, 48, image::Rgb([40, 80, 120]));
+        let image_vec = clip.image(&image).expect("image");
+        let text_vec = clip.text("a red square").expect("text");
+        assert_eq!(image_vec.len(), dim);
+        assert_eq!(text_vec.len(), dim);
     }
 }

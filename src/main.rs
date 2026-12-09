@@ -81,6 +81,8 @@ enum Command {
     },
     /// Download the OCR and CLIP models and verify their hashes.
     FetchModels,
+    /// Embed one folder with SigLIP 2 without replacing the CLIP library.
+    TrySiglip { folder: PathBuf },
 }
 
 fn main() {
@@ -193,6 +195,14 @@ fn run() -> Result<()> {
                 println!("{}", item.path);
             }
             eprintln!("{} files", items.len());
+            Ok(())
+        }
+        Some(Command::TrySiglip { folder }) => {
+            let mut engine = Engine::open(cfg)?;
+            for note in engine.notes() {
+                eprintln!("{note}");
+            }
+            engine.try_siglip_folder(&folder)?;
             Ok(())
         }
         Some(Command::FetchModels) => {

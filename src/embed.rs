@@ -191,6 +191,32 @@ impl Store {
         slots
     }
 
+    pub fn contains(&self, id: i64) -> bool {
+        let at = self.offset(id);
+        if at + 4 > self.mmap.len() {
+            return false;
+        }
+        let Ok(bytes) = self.mmap[at..at + 4].try_into() else {
+            return false;
+        };
+        f32::from_le_bytes(bytes) > 0.0
+    }
+
+    /// Scores only these file ids. The main search stays a top-k over the whole library.
+    pub fn score_ids(&self, query: &[f32], ids: &[i64]) -> Vec<(i64, f32)> {
+        if query.len() != self.dim as usize {
+            return Vec::new();
+        }
+        let mut scored = Vec::new();
+        for id in ids {
+            if let Some(score) = self.score(*id, query) {
+                scored.push((*id, score));
+            }
+        }
+        scored.sort_by(|a, b| b.1.total_cmp(&a.1));
+        scored
+    }
+
     fn score(&self, id: i64, query: &[f32]) -> Option<f32> {
         let at = self.offset(id);
         if at + self.record_len() > self.mmap.len() {
