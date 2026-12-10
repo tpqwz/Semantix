@@ -1,6 +1,6 @@
 # Semantix
 
-Version 0.1.0-alpha.3.
+Version 0.2.0.
 
 Offline desktop gallery. Point it at a folder of photos, screenshots, and scans. It indexes them on this machine: thumbnails, EXIF, PaddleOCR text, and CLIP embeddings. Search a receipt number, describe a picture, or drop an image to find similar ones.
 
@@ -8,13 +8,13 @@ Nothing leaves the computer after the models are present. There is no account an
 
 ## Download
 
-[v0.1.0-alpha.3](https://github.com/tpqwz/Semantix/releases/tag/v0.1.0-alpha.3) is one executable per platform. The file is the program.
+[v0.2.0](https://github.com/tpqwz/Semantix/releases/tag/v0.2.0) is one executable per platform. The file is the program.
 
 | Platform | File |
 | --- | --- |
-| Linux x64 | [semantix-linux-x64](https://github.com/tpqwz/Semantix/releases/download/v0.1.0-alpha.3/semantix-linux-x64) |
-| macOS arm64 | [semantix-osx-arm64](https://github.com/tpqwz/Semantix/releases/download/v0.1.0-alpha.3/semantix-osx-arm64) |
-| Windows x64 | [semantix-win-x64.exe](https://github.com/tpqwz/Semantix/releases/download/v0.1.0-alpha.3/semantix-win-x64.exe) |
+| Linux x64 | [semantix-linux-x64](https://github.com/tpqwz/Semantix/releases/download/v0.2.0/semantix-linux-x64) |
+| macOS arm64 | [semantix-osx-arm64](https://github.com/tpqwz/Semantix/releases/download/v0.2.0/semantix-osx-arm64) |
+| Windows x64 | [semantix-win-x64.exe](https://github.com/tpqwz/Semantix/releases/download/v0.2.0/semantix-win-x64.exe) |
 
 On Linux and macOS, `chmod +x` the download before the first launch. The first OCR or CLIP run downloads ONNX Runtime. Download models, or `semantix fetch-models`, downloads the model files. Both are checked against a published SHA-256.
 
