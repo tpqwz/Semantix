@@ -3182,6 +3182,7 @@ dependencies = [
  "memmap2",
  "ndarray",
  "ort",
+ "rayon",
  "regex",
  "rfd",
  "rusqlite",

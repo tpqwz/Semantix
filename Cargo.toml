@@ -28,6 +28,7 @@ memmap2 = "0.9"
 ndarray = "0.17"
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "half", "load-dynamic", "cuda", "api-22", "preload-dylibs"] }
 regex = "1"
+rayon = "1.12"
 rfd = { version = "0.15.4", default-features = false }
 rusqlite = { version = "0.32", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }

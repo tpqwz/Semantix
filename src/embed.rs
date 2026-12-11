@@ -9,6 +9,7 @@
 
 use anyhow::{anyhow, Result};
 use memmap2::MmapMut;
+use rayon::prelude::*;
 use std::fs::File;
 use std::path::Path;
 
@@ -346,20 +347,19 @@ pub(crate) fn group_slots(
     threshold: f32,
     mut keep_going: impl FnMut(usize) -> bool,
 ) -> Option<Vec<Group>> {
-    let count = slots.len();
+    let prepared = prepare_slots(slots);
+    let count = prepared.len();
     let mut parent: Vec<usize> = (0..count).collect();
     let mut rank = vec![0u8; count];
     let mut best = vec![0.0f32; count];
-    for left in 0..count {
-        if !keep_going(left) {
+    if threshold >= 0.93 {
+        if link_by_sign_hash(&prepared, threshold, &mut keep_going, &mut parent, &mut rank, &mut best).is_none()
+        {
             return None;
         }
-        for right in (left + 1)..count {
-            let score = pair_cosine(slots[left].1, &slots[left].2, slots[right].1, &slots[right].2);
-            if score >= threshold {
-                unite(&mut parent, &mut rank, &mut best, left, right, score);
-            }
-        }
+    } else if link_by_coordinate(&prepared, threshold, &mut keep_going, &mut parent, &mut rank, &mut best).is_none()
+    {
+        return None;
     }
     let mut buckets: Vec<Vec<i64>> = vec![Vec::new(); count];
     for (index, slot) in slots.iter().enumerate() {
@@ -377,6 +377,202 @@ pub(crate) fn group_slots(
     Some(groups)
 }
 
+struct Prepared {
+    q: Vec<i8>,
+    scale: f32,
+    /// Squared length of the reconstructed vector.
+    norm2: f32,
+    /// Reconstructed values on the coordinates with the most spread.
+    lead: [f32; 8],
+    /// L2 norm of the reconstructed tail after each quarter of the vector.
+    rest: [f32; 3],
+    splits: [usize; 3],
+}
+
+/// Order coordinates so the first ones carry the most spread, then remember
+/// how much length is left after each quarter. A pair whose best possible
+/// cosine is under the cutoff is skipped. The bound is the partial dot plus
+/// the product of the tails, so a real match is not dropped.
+fn prepare_slots(slots: &[(i64, f32, Vec<i8>)]) -> Vec<Prepared> {
+    let dim = slots.first().map(|slot| slot.2.len()).unwrap_or(0);
+    let mut spread = vec![0.0f32; dim];
+    for slot in slots {
+        for (value, acc) in slot.2.iter().zip(spread.iter_mut()) {
+            let v = *value as f32;
+            *acc += v * v;
+        }
+    }
+    let mut order: Vec<usize> = (0..dim).collect();
+    order.sort_by(|&a, &b| spread[b].total_cmp(&spread[a]).then(a.cmp(&b)));
+    let splits = [dim / 4, dim / 2, dim * 3 / 4];
+    slots
+        .iter()
+        .map(|slot| {
+            let q: Vec<i8> = order.iter().map(|&index| slot.2[index]).collect();
+            let mut sum_sq = 0.0f32;
+            let mut lead = [0.0f32; 8];
+            for (index, value) in q.iter().enumerate() {
+                let v = *value as f32;
+                sum_sq += v * v;
+                if index < 8 {
+                    lead[index] = slot.1 * v;
+                }
+            }
+            let mut rest = [0.0f32; 3];
+            for (split_index, &end) in splits.iter().enumerate() {
+                let mut tail = 0.0f32;
+                for value in q.iter().skip(end) {
+                    let v = *value as f32;
+                    tail += v * v;
+                }
+                rest[split_index] = slot.1 * tail.sqrt();
+            }
+            Prepared {
+                q,
+                scale: slot.1,
+                norm2: slot.1 * slot.1 * sum_sq,
+                lead,
+                rest,
+                splits,
+            }
+        })
+        .collect()
+}
+
+fn link_by_coordinate(
+    prepared: &[Prepared],
+    threshold: f32,
+    keep_going: &mut impl FnMut(usize) -> bool,
+    parent: &mut [usize],
+    rank: &mut [u8],
+    best: &mut [f32],
+) -> Option<()> {
+    let count = prepared.len();
+    let mut order: Vec<usize> = (0..count).collect();
+    order.sort_by(|&a, &b| prepared[a].lead[0].total_cmp(&prepared[b].lead[0]));
+    let lead0: Vec<f32> = order.iter().map(|&index| prepared[index].lead[0]).collect();
+    let max_norm2 = prepared.iter().map(|slot| slot.norm2).fold(0.0f32, f32::max);
+    for position in 0..count {
+        if !keep_going(position) {
+            return None;
+        }
+        let left = order[position];
+        let a = &prepared[left];
+        let reach = (a.norm2 + max_norm2 - 2.0 * threshold).max(0.0).sqrt() + 1.0e-3;
+        let end = lead0.partition_point(|&value| value <= a.lead[0] + reach);
+        for right_pos in (position + 1)..end {
+            let right = order[right_pos];
+            let b = &prepared[right];
+            let limit = (a.norm2 + b.norm2 - 2.0 * threshold).max(0.0).sqrt() + 1.0e-3;
+            let separated = a
+                .lead
+                .iter()
+                .zip(b.lead)
+                .any(|(left_value, right_value)| (left_value - right_value).abs() > limit);
+            if separated {
+                continue;
+            }
+            if let Some(score) = pair_if_close(a, b, threshold) {
+                unite(parent, rank, best, left, right, score);
+            }
+        }
+    }
+    Some(())
+}
+
+/// Photos that could still be near-duplicates tend to share the sign of the
+/// same coordinates. At the default cutoff this finds the pairs, then the
+/// cosine check drops anything that only shared a sign pattern.
+fn link_by_sign_hash(
+    prepared: &[Prepared],
+    threshold: f32,
+    keep_going: &mut impl FnMut(usize) -> bool,
+    parent: &mut [usize],
+    rank: &mut [u8],
+    best: &mut [f32],
+) -> Option<()> {
+    const TABLES: usize = 24;
+    let count = prepared.len();
+    if count > 0 && !keep_going(0) {
+        return None;
+    }
+    let dim = prepared.first().map(|slot| slot.q.len()).unwrap_or(1).max(1);
+    let hits: Vec<(usize, usize, f32)> = (0..TABLES)
+        .into_par_iter()
+        .flat_map(|table| bucket_hits(prepared, table, dim, threshold))
+        .collect();
+    if count > 0 && !keep_going(count - 1) {
+        return None;
+    }
+    for (left, right, score) in hits {
+        unite(parent, rank, best, left, right, score);
+    }
+    Some(())
+}
+
+fn bucket_hits(prepared: &[Prepared], table: usize, dim: usize, threshold: f32) -> Vec<(usize, usize, f32)> {
+    const BITS: usize = 12;
+    let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); 1 << BITS];
+    for (index, slot) in prepared.iter().enumerate() {
+        let mut hash = 0usize;
+        for bit in 0..BITS {
+            let coord = plane_index(table, bit, dim);
+            if slot.q[coord] >= 0 {
+                hash |= 1 << bit;
+            }
+        }
+        buckets[hash].push(index);
+    }
+    let mut hits = Vec::new();
+    for members in buckets {
+        if members.len() < 2 {
+            continue;
+        }
+        for left_at in 0..members.len() {
+            for right_at in (left_at + 1)..members.len() {
+                let left = members[left_at];
+                let right = members[right_at];
+                if let Some(score) = pair_if_close(&prepared[left], &prepared[right], threshold) {
+                    hits.push((left, right, score));
+                }
+            }
+        }
+    }
+    hits
+}
+
+fn plane_index(table: usize, bit: usize, dim: usize) -> usize {
+    let mut x = (table as u32).wrapping_mul(0x9E37_79B9) ^ (bit as u32).wrapping_mul(0x85EB_CA6B);
+    x ^= x << 13;
+    x ^= x >> 17;
+    x ^= x << 5;
+    (x as usize) % dim
+}
+
+fn pair_if_close(a: &Prepared, b: &Prepared, threshold: f32) -> Option<f32> {
+    let mut dot: i64 = 0;
+    let mut at = 0;
+    for split in 0..3 {
+        let end = a.splits[split];
+        while at < end {
+            dot += a.q[at] as i64 * b.q[at] as i64;
+            at += 1;
+        }
+        let partial = a.scale * b.scale * dot as f32;
+        let bound = partial + a.rest[split] * b.rest[split];
+        if bound + 1.0e-3 < threshold {
+            return None;
+        }
+    }
+    while at < a.q.len() {
+        dot += a.q[at] as i64 * b.q[at] as i64;
+        at += 1;
+    }
+    let score = a.scale * b.scale * dot as f32;
+    (score >= threshold).then_some(score)
+}
+
+#[cfg(test)]
 fn pair_cosine(scale_a: f32, a: &[i8], scale_b: f32, b: &[i8]) -> f32 {
     let mut dot: i64 = 0;
     for (left, right) in a.iter().zip(b) {
@@ -425,6 +621,58 @@ mod tests {
     fn unit(values: &[f32]) -> Vec<f32> {
         let norm = values.iter().map(|v| v * v).sum::<f32>().sqrt();
         values.iter().map(|v| v / norm).collect()
+    }
+
+    #[test]
+    #[ignore]
+    fn time_the_local_library_duplicate_scan() {
+        let path = std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
+            .join(".local/share/semantix/embeddings-clip-vit-b32.bin");
+        if !path.is_file() {
+            return;
+        }
+        let store = Store::open(&path, 512).unwrap();
+        let started = std::time::Instant::now();
+        let groups = store.groups(0.95);
+        eprintln!(
+            "0.95 groups {} in {:.2}s over {} vectors",
+            groups.len(),
+            started.elapsed().as_secs_f32(),
+            store.filled_ids().len()
+        );
+    }
+
+    #[test]
+    fn early_stop_keeps_every_pair_over_the_cutoff() {
+        let dim = 32;
+        let mut slots = Vec::new();
+        for n in 0..24 {
+            let values: Vec<f32> = (0..dim)
+                .map(|i| ((i * 17 + n * 13) % 11) as f32 - 5.0)
+                .collect();
+            let (scale, q) = quantize(&unit(&values));
+            slots.push((n as i64, scale, q));
+        }
+        let near = unit(&(0..dim).map(|i| ((i * 17) % 11) as f32 - 5.0).collect::<Vec<_>>());
+        let mut nudged = near.clone();
+        nudged[0] += 0.05;
+        let (scale, q) = quantize(&unit(&nudged));
+        slots.push((100, scale, q));
+        for threshold in [0.80f32, 0.95] {
+            for left in 0..slots.len() {
+                for right in (left + 1)..slots.len() {
+                    let full = pair_cosine(slots[left].1, &slots[left].2, slots[right].1, &slots[right].2);
+                    let prepared = prepare_slots(&slots);
+                    let stopped = pair_if_close(&prepared[left], &prepared[right], threshold);
+                    if full >= threshold {
+                        let stopped = stopped.expect("a pair over the cutoff was dropped");
+                        assert!((stopped - full).abs() < 1e-3, "{stopped} vs {full}");
+                    } else {
+                        assert!(stopped.is_none());
+                    }
+                }
+            }
+        }
     }
 
     #[test]
