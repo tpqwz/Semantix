@@ -451,31 +451,42 @@ fn link_by_coordinate(
     let mut order: Vec<usize> = (0..count).collect();
     order.sort_by(|&a, &b| prepared[a].lead[0].total_cmp(&prepared[b].lead[0]));
     let lead0: Vec<f32> = order.iter().map(|&index| prepared[index].lead[0]).collect();
+    if count > 0 && !keep_going(0) {
+        return None;
+    }
     let max_norm2 = prepared.iter().map(|slot| slot.norm2).fold(0.0f32, f32::max);
-    for position in 0..count {
-        if !keep_going(position) {
-            return None;
-        }
-        let left = order[position];
-        let a = &prepared[left];
-        let reach = (a.norm2 + max_norm2 - 2.0 * threshold).max(0.0).sqrt() + 1.0e-3;
-        let end = lead0.partition_point(|&value| value <= a.lead[0] + reach);
-        for right_pos in (position + 1)..end {
-            let right = order[right_pos];
-            let b = &prepared[right];
-            let limit = (a.norm2 + b.norm2 - 2.0 * threshold).max(0.0).sqrt() + 1.0e-3;
-            let separated = a
-                .lead
-                .iter()
-                .zip(b.lead)
-                .any(|(left_value, right_value)| (left_value - right_value).abs() > limit);
-            if separated {
-                continue;
+    let hits: Vec<(usize, usize, f32)> = (0..count)
+        .into_par_iter()
+        .flat_map(|position| {
+            let left = order[position];
+            let a = &prepared[left];
+            let reach = (a.norm2 + max_norm2 - 2.0 * threshold).max(0.0).sqrt() + 1.0e-3;
+            let end = lead0.partition_point(|&value| value <= a.lead[0] + reach);
+            let mut found = Vec::new();
+            for right_pos in (position + 1)..end {
+                let right = order[right_pos];
+                let b = &prepared[right];
+                let limit = (a.norm2 + b.norm2 - 2.0 * threshold).max(0.0).sqrt() + 1.0e-3;
+                let separated = a
+                    .lead
+                    .iter()
+                    .zip(b.lead)
+                    .any(|(left_value, right_value)| (left_value - right_value).abs() > limit);
+                if separated {
+                    continue;
+                }
+                if let Some(score) = pair_if_close(a, b, threshold) {
+                    found.push((left, right, score));
+                }
             }
-            if let Some(score) = pair_if_close(a, b, threshold) {
-                unite(parent, rank, best, left, right, score);
-            }
-        }
+            found
+        })
+        .collect();
+    if count > 0 && !keep_going(count - 1) {
+        return None;
+    }
+    for (left, right, score) in hits {
+        unite(parent, rank, best, left, right, score);
     }
     Some(())
 }
@@ -632,13 +643,22 @@ mod tests {
             return;
         }
         let store = Store::open(&path, 512).unwrap();
+        let vectors = store.filled_ids().len();
         let started = std::time::Instant::now();
         let groups = store.groups(0.95);
         eprintln!(
             "0.95 groups {} in {:.2}s over {} vectors",
             groups.len(),
             started.elapsed().as_secs_f32(),
-            store.filled_ids().len()
+            vectors
+        );
+        let started = std::time::Instant::now();
+        let groups = store.groups(0.80);
+        eprintln!(
+            "0.80 groups {} in {:.2}s over {} vectors",
+            groups.len(),
+            started.elapsed().as_secs_f32(),
+            vectors
         );
     }
 
